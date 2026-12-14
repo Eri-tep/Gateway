@@ -1,0 +1,7 @@
+{
+  "platformio-ide.useBuiltinPIOCore": true,
+  "git.autoRepositoryDetection": "sub",
+  "git.ignoredRepositories": [
+    "/Users/eri/Documents/Home/SmartThings"
+  ]
+}
