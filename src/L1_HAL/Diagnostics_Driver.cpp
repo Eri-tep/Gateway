@@ -11,6 +11,7 @@
 #include <driver/uart.h>
 #include <esp_ota_ops.h>
 #include <esp_task_wdt.h>
+#include <esp_timer.h>
 #include <esp_wifi.h>
 #if CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH
 #include <esp_core_dump.h>
@@ -776,11 +777,60 @@ void System_ClearRebootLog() noexcept {
 // ── SystemMetricsTracker & Telemetry Implementations ─────────────────────────
 
 namespace {
-constexpr uint32_t MIN_SAMPLE_INTERVAL_MS = 100;
-constexpr uint32_t CPU0_BASE_LOAD = 3;
-constexpr uint32_t CPU0_PPS_DIVISOR = 3;
-constexpr uint32_t CPU1_BASE_LOAD = 2;
-constexpr uint32_t CPU1_PPS_DIVISOR = 8;
+std::atomic<uint8_t> s_cached_cpu0{0};
+std::atomic<uint8_t> s_cached_cpu1{0};
+
+constexpr uint8_t CPU_HYSTERESIS_PCT = 2;
+constexpr uint32_t CPU_STABILIZE_MS = 3000;
+
+struct CpuCoreStabilizer {
+  uint8_t confirmed_pct{0};
+  uint32_t cand_start_ms{0};
+  uint32_t cand_sum{0};
+  uint32_t cand_count{0};
+
+  uint8_t update(uint8_t raw_pct, uint32_t now_ms) noexcept {
+    const uint8_t diff = (raw_pct >= confirmed_pct)
+                             ? static_cast<uint8_t>(raw_pct - confirmed_pct)
+                             : static_cast<uint8_t>(confirmed_pct - raw_pct);
+    if (diff < CPU_HYSTERESIS_PCT) {
+      cand_sum = 0;
+      cand_count = 0;
+      return confirmed_pct;
+    }
+
+    if (cand_count == 0) {
+      cand_start_ms = now_ms;
+    }
+    cand_sum += raw_pct;
+    cand_count++;
+
+    if (static_cast<uint32_t>(now_ms - cand_start_ms) >= CPU_STABILIZE_MS) {
+      confirmed_pct =
+          static_cast<uint8_t>((cand_sum + (cand_count / 2U)) / cand_count);
+      cand_sum = 0;
+      cand_count = 0;
+    }
+    return confirmed_pct;
+  }
+};
+
+struct CpuSamplerState {
+  bool initialized{false};
+  uint32_t prev_wall_us{0};
+  uint32_t prev_idle[2]{0, 0};
+  CpuCoreStabilizer core[2]{};
+};
+
+CpuSamplerState s_cpu_sampler{};
+
+uint8_t computeRawCpuPct(uint32_t idle_delta, uint32_t dt_us) noexcept {
+  const uint32_t busy = (idle_delta < dt_us) ? (dt_us - idle_delta) : 0U;
+  const uint64_t pct = (static_cast<uint64_t>(busy) * 100ULL +
+                        static_cast<uint64_t>(dt_us) / 2ULL) /
+                       static_cast<uint64_t>(dt_us);
+  return static_cast<uint8_t>(std::min<uint64_t>(100ULL, pct));
+}
 
 struct MetricAccumulator {
   uint32_t cpu0_sum = 0, cpu1_sum = 0, ram_sum = 0, flash_sum = 0;
@@ -920,62 +970,8 @@ MetricSample SystemMetricsTracker::getCurrent() const noexcept {
 int8_t System_ReadTempC() { return static_cast<int8_t>(temperatureRead()); }
 
 void System_ReadCpuPct(uint8_t &cpu0_out, uint8_t &cpu1_out) {
-  static std::atomic<uint32_t> s_last_time_ms{0}, s_last_ch1{0}, s_last_ch23{0},
-      s_last_tcp{0};
-
-  uint32_t now_ms = millis();
-  uint32_t prev_ms = s_last_time_ms.load(std::memory_order_relaxed);
-
-  uint32_t cur_ch1 = s_pkt_stats.ch1.rx_pkts.load(std::memory_order_relaxed) +
-                     s_pkt_stats.ch1.tx_pkts.load(std::memory_order_relaxed);
-  uint32_t cur_ch23 = s_pkt_stats.ch2.rx_pkts.load(std::memory_order_relaxed) +
-                      s_pkt_stats.ch2.tx_pkts.load(std::memory_order_relaxed) +
-                      s_pkt_stats.ch3.rx_pkts.load(std::memory_order_relaxed) +
-                      s_pkt_stats.ch3.tx_pkts.load(std::memory_order_relaxed) +
-                      s_pkt_stats.ch4.rx_pkts.load(std::memory_order_relaxed) +
-                      s_pkt_stats.ch4.tx_pkts.load(std::memory_order_relaxed);
-  uint32_t cur_tcp = s_pkt_stats.ch5.rx_pkts.load(std::memory_order_relaxed) +
-                     s_pkt_stats.ch5.tx_pkts.load(std::memory_order_relaxed) +
-                     s_pkt_stats.ch6.rx_pkts.load(std::memory_order_relaxed) +
-                     s_pkt_stats.ch6.tx_pkts.load(std::memory_order_relaxed);
-
-  uint32_t elapsed_ms = now_ms - prev_ms;
-  if (!prev_ms || elapsed_ms < MIN_SAMPLE_INTERVAL_MS) {
-    if (!prev_ms) {
-      s_last_time_ms.store(now_ms, std::memory_order_relaxed);
-      s_last_ch1.store(cur_ch1, std::memory_order_relaxed);
-      s_last_ch23.store(cur_ch23, std::memory_order_relaxed);
-      s_last_tcp.store(cur_tcp, std::memory_order_relaxed);
-    }
-    cpu0_out = 4;
-    cpu1_out = 3;
-    return;
-  }
-
-  auto get_delta = [](uint32_t cur, std::atomic<uint32_t> &last) {
-    uint32_t prev = last.exchange(cur, std::memory_order_relaxed);
-    return (cur >= prev) ? (cur - prev) : cur;
-  };
-
-  s_last_time_ms.store(now_ms, std::memory_order_relaxed);
-  uint32_t delta_tcp = get_delta(cur_tcp, s_last_tcp);
-  uint32_t delta_uart =
-      get_delta(cur_ch1, s_last_ch1) + get_delta(cur_ch23, s_last_ch23);
-
-  uint32_t tcp_pps = static_cast<uint32_t>(
-      (static_cast<uint64_t>(delta_tcp) * 1000) / elapsed_ms);
-  uint32_t load0 = CPU0_BASE_LOAD + (tcp_pps / CPU0_PPS_DIVISOR);
-  if (WiFi.isConnected())
-    load0 += 1;
-  if (s_pkt_stats.ch6.is_connected.load(std::memory_order_relaxed))
-    load0 += 1;
-
-  uint32_t uart_pps = static_cast<uint32_t>(
-      (static_cast<uint64_t>(delta_uart) * 1000) / elapsed_ms);
-  uint32_t load1 = CPU1_BASE_LOAD + (uart_pps / CPU1_PPS_DIVISOR);
-
-  cpu0_out = static_cast<uint8_t>(std::min<uint32_t>(load0, 99UL));
-  cpu1_out = static_cast<uint8_t>(std::min<uint32_t>(load1, 99UL));
+  cpu0_out = s_cached_cpu0.load(std::memory_order_relaxed);
+  cpu1_out = s_cached_cpu1.load(std::memory_order_relaxed);
 }
 
 void System_TakeSnapshot(SysSnapshot &sys, HwSnapshot &hw, StackSnapshot &st,
@@ -1068,8 +1064,42 @@ void System_GetCh1Metrics(uint32_t &poll_cnt, uint32_t &vip_cnt, uint32_t &norma
 }
 
 void System_RecordMetricsSample(uint16_t used_ram_kb) noexcept {
-  uint8_t c0 = 0, c1 = 0;
-  System_ReadCpuPct(c0, c1);
+  const int64_t now_us64 = esp_timer_get_time();
+  const uint32_t now_us = static_cast<uint32_t>(now_us64);
+  const uint32_t now_ms = static_cast<uint32_t>(now_us64 / 1000LL);
+  const uint32_t idle0 =
+      static_cast<uint32_t>(ulTaskGetIdleRunTimeCounterForCore(0));
+  const uint32_t idle1 =
+      static_cast<uint32_t>(ulTaskGetIdleRunTimeCounterForCore(1));
+
+  uint8_t c0 = s_cached_cpu0.load(std::memory_order_relaxed);
+  uint8_t c1 = s_cached_cpu1.load(std::memory_order_relaxed);
+
+  if (!s_cpu_sampler.initialized) {
+    s_cpu_sampler.prev_wall_us = now_us;
+    s_cpu_sampler.prev_idle[0] = idle0;
+    s_cpu_sampler.prev_idle[1] = idle1;
+    s_cpu_sampler.initialized = true;
+  } else {
+    const uint32_t dt = now_us - s_cpu_sampler.prev_wall_us;
+    if (dt > 0) {
+      const uint32_t d_idle0 = idle0 - s_cpu_sampler.prev_idle[0];
+      const uint32_t d_idle1 = idle1 - s_cpu_sampler.prev_idle[1];
+      s_cpu_sampler.prev_wall_us = now_us;
+      s_cpu_sampler.prev_idle[0] = idle0;
+      s_cpu_sampler.prev_idle[1] = idle1;
+
+      const uint8_t raw0 = computeRawCpuPct(d_idle0, dt);
+      const uint8_t raw1 = computeRawCpuPct(d_idle1, dt);
+
+      c0 = s_cpu_sampler.core[0].update(raw0, now_ms);
+      c1 = s_cpu_sampler.core[1].update(raw1, now_ms);
+
+      s_cached_cpu0.store(c0, std::memory_order_relaxed);
+      s_cached_cpu1.store(c1, std::memory_order_relaxed);
+    }
+  }
+
   s_metrics.addSample(c0, c1, used_ram_kb, System_ReadTempC());
 }
 
