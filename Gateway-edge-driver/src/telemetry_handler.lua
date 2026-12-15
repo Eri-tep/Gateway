@@ -307,12 +307,11 @@ function TelemetryHandler.handle_telemetry(driver, device, data)
     emit_event(device, comp_diag, cap_cpu.cpuLoad({ value = cpu_str }))
   end
 
-  -- 3-2. Ram (접두사 제거: X% (Y / 320 KB), 5% 데드밴드 양자화 및 used_heap 역산)
+  -- 3-2. Ram (접두사 제거: X% (Y / 320 KB), used_heap 5KB 양자화)
   local free_heap = (data.system and data.system.free_heap_kb) or 77
   local raw_used_heap = math.max(0, 320 - free_heap)
-  local raw_ram_pct = math.max(0, math.min(100, raw_used_heap * 100 / 320))
-  local ram_pct = math.floor(raw_ram_pct + 0.5)
-  local used_heap = raw_used_heap
+  local used_heap = math.floor(raw_used_heap / 5 + 0.5) * 5
+  local ram_pct = math.floor(used_heap * 100 / 320 + 0.5)
   local ram_str = string.format("%d%% (%d / 320 KB)", ram_pct, used_heap)
   local cap_ram = capabilities["digituniverse06711.ram"]
   if cap_ram then
