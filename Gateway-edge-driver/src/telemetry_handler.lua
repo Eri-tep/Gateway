@@ -19,37 +19,101 @@ local function is_newer_version(new_v, cur_v)
   return n_pat > c_pat
 end
 
+-- Helper to compare primitive or table event values
+local function values_equal(a, b)
+  if a == b then return true end
+  if type(a) ~= "table" or type(b) ~= "table" then return false end
+  for k, v in pairs(a) do
+    if not values_equal(v, b[k]) then return false end
+  end
+  for k, _ in pairs(b) do
+    if a[k] == nil then return false end
+  end
+  return true
+end
+
 -- Helper to emit component event safely with smart value deduplication
 local function emit_event(device, comp, cap_event)
-  if comp and cap_event then
-    local cache = device:get_field("__emit_cache")
-    if not cache then
-      cache = {}
-      device:set_field("__emit_cache", cache)
+  if not (device and cap_event) then return end
+
+  local target_comp = comp or (device.profile and device.profile.components and device.profile.components["main"])
+  local c_id = (target_comp and target_comp.id) or "main"
+
+  local cap_id = cap_event.capability_id
+    or (type(cap_event.capability) == "table" and cap_event.capability.ID)
+    or cap_event.capability
+  local attr = cap_event.attribute_id
+    or (type(cap_event.attribute) == "table" and cap_event.attribute.NAME)
+    or cap_event.attribute
+
+  local new_val
+  if type(cap_event.state) == "table" and cap_event.state.value ~= nil then
+    new_val = cap_event.state.value
+  else
+    new_val = cap_event.value
+  end
+
+  local function dispatch()
+    local ev, err
+    if target_comp then
+      ev, err = device:emit_component_event(target_comp, cap_event)
+    else
+      ev, err = device:emit_event(cap_event)
     end
-
-    local c_id = comp.id or "main"
-    local cap_id = cap_event.capability
-    local attr = cap_event.attribute
-    local cache_key = c_id .. ":" .. tostring(cap_id) .. ":" .. tostring(attr)
-
-    local new_val = cap_event.value
-    local prev_val = cache[cache_key]
-
-    -- 값이 변경되었거나 캐시가 없는 경우에만 방출
-    if prev_val == nil or prev_val ~= new_val then
-      cache[cache_key] = new_val
-      cap_event.state_change = true
-      local ev, err = device:emit_component_event(comp, cap_event)
-      if err then
-        log.error(string.format("Failed to emit event: %s", tostring(err)))
-      end
+    if err then
+      log.error(string.format("Failed to emit event: %s", tostring(err)))
     end
+  end
+
+  if cap_id == nil or attr == nil or new_val == nil then
+    dispatch()
+    return
+  end
+
+  local cache = device:get_field("__emit_cache")
+  if not cache then
+    cache = {}
+    device:set_field("__emit_cache", cache)
+  end
+
+  local cache_key = tostring(c_id) .. ":" .. tostring(cap_id) .. ":" .. tostring(attr)
+  local prev_val = cache[cache_key]
+
+  -- 값이 변경되었거나 캐시가 없는 경우에만 방출
+  if prev_val == nil or not values_equal(prev_val, new_val) then
+    cache[cache_key] = new_val
+    dispatch()
   end
 end
 
--- Unified rolling ticker interval (seconds)
+TelemetryHandler.emit_event = emit_event
+
+-- Deadband + step quantization helper to suppress minor metric jitter
+local function deadband_quantize(device, field_key, raw_val, step)
+  local val = math.max(0, math.min(100, tonumber(raw_val) or 0))
+  local prev = device:get_field(field_key)
+  if prev == nil or math.abs(val - prev) >= step then
+    local q = math.floor((val + step / 2) / step) * step
+    q = math.max(0, math.min(100, q))
+    device:set_field(field_key, q)
+    return q
+  end
+  return prev
+end
+
+-- Unified rolling ticker interval (seconds) & max laps
 local TICKER_INTERVAL = 10
+local DEFAULT_TICKER_MAX_LAPS = 2
+
+local function stop_master_ticker_if_empty(device, registry)
+  if next(registry) == nil then
+    local timer = device:get_field("master_roll_timer")
+    if timer then
+      device.thread:cancel_timer(timer)
+      device:set_field("master_roll_timer", nil)
+    end
+  end
+end
 
 -- Ensure the single unified master rolling ticker is running
 function TelemetryHandler.ensure_master_ticker(device)
@@ -57,29 +121,61 @@ function TelemetryHandler.ensure_master_ticker(device)
 
   local timer = device.thread:call_on_schedule(TICKER_INTERVAL, function()
     local registry = device:get_field("ticker_registry") or {}
-    for _, entry in pairs(registry) do
+    local finished_ids = {}
+    for ticker_id, entry in pairs(registry) do
       if entry.items and #entry.items > 1 and entry.cap and entry.comp then
-        entry.idx = (entry.idx % #entry.items) + 1
+        local next_idx = (entry.idx % #entry.items) + 1
+        if next_idx == 1 then
+          entry.laps = (entry.laps or 0) + 1
+        end
+        entry.idx = next_idx
         emit_event(device, entry.comp, entry.cap[entry.attr_name]({ value = entry.items[entry.idx] }))
+        if entry.max_laps and (entry.laps or 0) >= entry.max_laps then
+          table.insert(finished_ids, ticker_id)
+        end
+      else
+        table.insert(finished_ids, ticker_id)
       end
     end
+
+    for _, ticker_id in ipairs(finished_ids) do
+      registry[ticker_id] = nil
+      if ticker_id == "scan" then
+        device:set_field("scan_items", nil)
+      end
+    end
+    device:set_field("ticker_registry", registry)
+    stop_master_ticker_if_empty(device, registry)
   end, "master_roll_timer")
   device:set_field("master_roll_timer", timer)
 end
 
 -- Unified ticker registration: registers items to the master tick cycle
-function TelemetryHandler.register_ticker(device, comp, cap, attr_name, ticker_id, items, reset_idx)
+function TelemetryHandler.register_ticker(device, comp, cap, attr_name, ticker_id, items, reset_idx, max_laps)
   if not cap or not items or #items == 0 then return end
 
   local registry = device:get_field("ticker_registry") or {}
-  local current = registry[ticker_id] or { idx = 1 }
+  if #items <= 1 then
+    registry[ticker_id] = nil
+    device:set_field("ticker_registry", registry)
+    if ticker_id == "scan" then
+      device:set_field("scan_items", nil)
+    end
+    emit_event(device, comp, cap[attr_name]({ value = items[1] }))
+    stop_master_ticker_if_empty(device, registry)
+    return
+  end
+
+  local current = registry[ticker_id] or { idx = 1, laps = 0 }
   current.comp = comp
   current.cap = cap
   current.attr_name = attr_name
   current.items = items
+  current.max_laps = max_laps or current.max_laps or DEFAULT_TICKER_MAX_LAPS
 
   if reset_idx or current.idx > #items then
     current.idx = 1
+    current.laps = 0
   end
 
   registry[ticker_id] = current
@@ -201,19 +297,21 @@ function TelemetryHandler.handle_telemetry(driver, device, data)
   -- 3-0. Switch (시스템 재부팅 스위치) 🟦 대표 파란 헤더
   emit_event(device, comp_diag, capabilities.switch.switch.off())
 
-  -- 3-1. Cpu (접두사 제거: Core0(X%), Core1(Y%))
-  local c0 = (data.system and data.system.cpu0_load) or 0
-  local c1 = (data.system and data.system.cpu1_load) or 0
+  -- 3-1. Cpu (접두사 제거: Core0(X%), Core1(Y%), 5% 데드밴드 양자화)
+  local c0 = deadband_quantize(device, "cpu0_q", (data.system and data.system.cpu0_load) or 0, 5)
+  local c1 = deadband_quantize(device, "cpu1_q", (data.system and data.system.cpu1_load) or 0, 5)
   local cpu_str = string.format("Core0(%d%%), Core1(%d%%)", c0, c1)
   local cap_cpu = capabilities["digituniverse06711.cpu"]
   if cap_cpu then
     emit_event(device, comp_diag, cap_cpu.cpuLoad({ value = cpu_str }))
   end
 
-  -- 3-2. Ram (접두사 제거: X% (Y / 320 KB))
+  -- 3-2. Ram (접두사 제거: X% (Y / 320 KB), 5% 데드밴드 양자화 및 used_heap 역산)
   local free_heap = (data.system and data.system.free_heap_kb) or 77
-  local used_heap = math.max(0, 320 - free_heap)
-  local ram_pct = math.floor(math.max(0, math.min(100, used_heap * 100 / 320)))
+  local raw_used_heap = math.max(0, 320 - free_heap)
+  local raw_ram_pct = math.max(0, math.min(100, raw_used_heap * 100 / 320))
+  local ram_pct = deadband_quantize(device, "ram_pct_q", raw_ram_pct, 5)
+  local used_heap = math.floor(ram_pct * 320 / 100 + 0.5)
   local ram_str = string.format("%d%% (%d / 320 KB)", ram_pct, used_heap)
   local cap_ram = capabilities["digituniverse06711.ram"]
   if cap_ram then
@@ -297,15 +395,17 @@ function TelemetryHandler.handle_telemetry(driver, device, data)
     end
   end
 
-  -- 5-2. WiFi Info
+  -- 5-2. WiFi Info (10% 데드밴드 양자화)
   local wifi_data = data.wifi or {}
   local ssid = (wifi_data.ssid and wifi_data.ssid ~= "") and wifi_data.ssid or "Disconnected"
   local rssi = wifi_data.rssi or (sys and sys.wifi_rssi)
   local wifi_display
   if ssid == "Disconnected" then
+    device:set_field("wifi_lqi_q", nil)
     wifi_display = "Disconnected (0%)"
   elseif rssi then
-    local lqi = math.floor(math.min(100, math.max(0, 2 * (rssi + 100))))
+    local raw_lqi = math.min(100, math.max(0, 2 * (rssi + 100)))
+    local lqi = deadband_quantize(device, "wifi_lqi_q", raw_lqi, 10)
     wifi_display = string.format("%s (%d%%)", ssid, lqi)
   else
     wifi_display = string.format("%s (70%%)", ssid)
@@ -385,11 +485,10 @@ function TelemetryHandler.handle_telemetry(driver, device, data)
     emit_event(device, comp_ota, cap_ostate.build({ value = build_str }))
   end
 
-  -- 6-3. Uptime: Firmware 카드의 제일 하단에 배치 (1d 1h 1m 형식)
+  -- 6-3. Uptime: Firmware 카드의 제일 하단에 배치 (%dd %dh 형식)
   local up_days = math.floor(up_s / 86400)
   local up_hours = math.floor((up_s % 86400) / 3600)
-  local up_mins = math.floor((up_s % 3600) / 60)
-  local up_str = string.format("%dd %dh %dm", up_days, up_hours, up_mins)
+  local up_str = string.format("%dd %dh", up_days, up_hours)
   local cap_uptime = capabilities["digituniverse06711.uptime"]
   if cap_uptime then
     emit_event(device, comp_ota, cap_uptime.uptime({ value = up_str }))
@@ -412,6 +511,7 @@ local function update_door_motion(dev, comp, is_active, comp_name, log_name)
   if not cap_motion then return end
 
   local field_name = "doorphone_motion_timer_" .. comp_name
+  local state_field = "doorphone_motion_state_" .. comp_name
   local prev_timer = dev:get_field(field_name)
   if prev_timer then
     dev.thread:cancel_timer(prev_timer)
@@ -419,17 +519,32 @@ local function update_door_motion(dev, comp, is_active, comp_name, log_name)
   end
 
   if is_active then
+    dev:set_field(state_field, "active")
     log.info(string.format("🚪 [DOORPHONE REALTIME] %s Motion -> ACTIVE (호출 중)", log_name))
     dev:emit_component_event(comp, cap_motion.motion.active({ state_change = true }))
     local t = dev.thread:call_with_delay(30, function()
       dev:set_field(field_name, nil)
-      log.info(string.format("🚪 [DOORPHONE AUTO-RESET] %s Motion -> INACTIVE (30s 타임아웃 자동 복구)", log_name))
-      dev:emit_component_event(comp, cap_motion.motion.inactive({ state_change = true }))
+      if dev:get_field(state_field) ~= "inactive" then
+        dev:set_field(state_field, "inactive")
+        log.info(string.format("🚪 [DOORPHONE AUTO-RESET] %s Motion -> INACTIVE (30s 타임아웃 자동 복구)", log_name))
+        dev:emit_component_event(comp, cap_motion.motion.inactive())
+      end
     end)
     dev:set_field(field_name, t)
   else
+    local prev_state = dev:get_field(state_field)
+    if prev_state == nil then
+      local latest = dev:get_latest_state(comp.id or comp_name, cap_motion.ID, cap_motion.motion.NAME)
+      if latest == "inactive" then
+        dev:set_field(state_field, "inactive")
+        return
+      end
+    elseif prev_state == "inactive" then
+      return
+    end
+    dev:set_field(state_field, "inactive")
     log.info(string.format("🚪 [DOORPHONE REALTIME] %s Motion -> INACTIVE (대기)", log_name))
-    dev:emit_component_event(comp, cap_motion.motion.inactive({ state_change = true }))
+    dev:emit_component_event(comp, cap_motion.motion.inactive())
   end
 end
 
@@ -481,37 +596,26 @@ local FCU_ERR_MAP = {
   [6] = "동결 방지 보호 (E6)",
 }
 
+local function emit_elevator_state(dev, is_calling, hist_text)
+  if capabilities.switch then
+    local sw_evt = is_calling and capabilities.switch.switch.on() or capabilities.switch.switch.off()
+    emit_event(dev, nil, sw_evt)
+  end
+  local cap_hist = capabilities["digituniverse06711.history"]
+  if cap_hist then
+    emit_event(dev, nil, cap_hist.history({ value = hist_text }))
+  end
+end
+
 local ELEVATOR_FSM = {
   [1] = { -- Calling 상태 (pwr == 1)
-    target_state = "calling",
     emit = function(dev)
-      if capabilities.switch then
-        local on_evt = capabilities.switch.switch.on()
-        on_evt.state_change = true
-        dev:emit_event(on_evt)
-      end
-      local cap_hist = capabilities["digituniverse06711.history"]
-      if cap_hist then
-        local h_evt = cap_hist.history({ value = "호출 중" })
-        h_evt.state_change = true
-        dev:emit_event(h_evt)
-      end
+      emit_elevator_state(dev, true, "호출 중")
     end
   },
   [0] = { -- Idle 상태 (pwr == 0)
-    target_state = "idle",
     emit = function(dev)
-      if capabilities.switch then
-        local off_sw = capabilities.switch.switch.off()
-        off_sw.state_change = true
-        dev:emit_event(off_sw)
-      end
-      local cap_hist = capabilities["digituniverse06711.history"]
-      if cap_hist then
-        local off_evt = cap_hist.history({ value = "대기 중" })
-        off_evt.state_change = true
-        dev:emit_event(off_evt)
-      end
+      emit_elevator_state(dev, false, "대기 중")
     end
   }
 }
@@ -529,11 +633,6 @@ local function transition_elevator_state(dev, target_pwr, delay_sec)
 
   local function apply_transition()
     dev:set_field(timer_key, nil)
-    local current_state = dev:get_field("ev_state_cache")
-    if current_state == fsm_entry.target_state then
-      return -- 상태 변화가 없으면 중복 이벤트 차단 (Event Flood 원천 방지)
-    end
-    dev:set_field("ev_state_cache", fsm_entry.target_state)
     fsm_entry.emit(dev)
   end
 

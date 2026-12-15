@@ -44,16 +44,18 @@ local function device_init(driver, device)
         local cap_motion = capabilities.motionSensor
         local comp_main = dev.profile.components["main"]
         if comp_main then
-          dev:emit_component_event(comp_main, capabilities.switch.switch.off())
+          telemetry_handler.emit_event(dev, comp_main, capabilities.switch.switch.off())
           if cap_motion then
-            dev:emit_component_event(comp_main, cap_motion.motion.inactive())
+            telemetry_handler.emit_event(dev, comp_main, cap_motion.motion.inactive())
+            dev:set_field("doorphone_motion_state_main", "inactive")
           end
         end
         local comp_lobby = dev.profile.components["lobby"]
         if comp_lobby then
-          dev:emit_component_event(comp_lobby, capabilities.switch.switch.off())
+          telemetry_handler.emit_event(dev, comp_lobby, capabilities.switch.switch.off())
           if cap_motion then
-            dev:emit_component_event(comp_lobby, cap_motion.motion.inactive())
+            telemetry_handler.emit_event(dev, comp_lobby, cap_motion.motion.inactive())
+            dev:set_field("doorphone_motion_state_lobby", "inactive")
           end
         end
       end,
@@ -70,78 +72,62 @@ local function device_init(driver, device)
         end
 
         local kwh_val = math.floor(monthly_kwh * 1000 + 0.5) / 1000
-        dev:emit_event(capabilities.energyMeter.energy({ value = kwh_val, unit = "kWh" }))
+        telemetry_handler.emit_event(dev, nil, capabilities.energyMeter.energy({ value = kwh_val, unit = "kWh" }))
       end,
 
       thermostat = function(dev)
         if dev:supports_capability_by_id(capabilities.switch.ID) then
-          local sw_ev = capabilities.switch.switch.off()
-          sw_ev.state_change = true
-          dev:emit_event(sw_ev)
+          telemetry_handler.emit_event(dev, nil, capabilities.switch.switch.off())
         end
         local cap_away = capabilities["digituniverse06711.heatingAway"]
         if cap_away and dev:supports_capability_by_id(cap_away.ID) then
-          local away_ev = cap_away.away("off")
-          away_ev.state_change = true
-          dev:emit_event(away_ev)
+          telemetry_handler.emit_event(dev, nil, cap_away.away("off"))
         end
         if dev:supports_capability_by_id(capabilities.thermostatMode.ID) then
-          dev:emit_event(capabilities.thermostatMode.supportedThermostatModes({ "heat", "away", "off" }))
+          telemetry_handler.emit_event(dev, nil, capabilities.thermostatMode.supportedThermostatModes({ "heat", "away", "off" }))
         end
       end,
 
       aircon = function(dev)
-        dev:emit_event(capabilities.airConditionerMode.supportedAcModes({ "cool", "dry", "wind", "auto", "heat" }))
+        telemetry_handler.emit_event(dev, nil, capabilities.airConditionerMode.supportedAcModes({ "cool", "dry", "wind", "auto", "heat" }))
       end,
 
       fcu = function(dev)
         local cap_sp = capabilities["digituniverse06711.fcuSetpoint"]
         if cap_sp and dev:supports_capability_by_id("digituniverse06711.fcuSetpoint") then
           local saved_sp = dev:get_field("last_fcu_setpoint") or 24
-          local ev = cap_sp.setpoint({ value = saved_sp, unit = "°C" })
-          ev.state_change = true
-          dev:emit_event(ev)
+          telemetry_handler.emit_event(dev, nil, cap_sp.setpoint({ value = saved_sp, unit = "°C" }))
         end
 
         local cap_mode = capabilities["digituniverse06711.fcuMode"]
         if cap_mode and dev:supports_capability_by_id("digituniverse06711.fcuMode") then
           local saved_mode = dev:get_field("last_fcu_mode") or "cool"
-          local ev = cap_mode.mode(saved_mode)
-          ev.state_change = true
-          dev:emit_event(ev)
+          telemetry_handler.emit_event(dev, nil, cap_mode.mode(saved_mode))
         end
 
         local cap_fan = capabilities["digituniverse06711.fcuFanSpeed"]
         if cap_fan and dev:supports_capability_by_id("digituniverse06711.fcuFanSpeed") then
           local saved_fan = dev:get_field("last_fcu_fan") or "auto"
-          local ev = cap_fan.fanSpeed(saved_fan)
-          ev.state_change = true
-          dev:emit_event(ev)
+          telemetry_handler.emit_event(dev, nil, cap_fan.fanSpeed(saved_fan))
         end
 
         local cap_osc = capabilities["digituniverse06711.fcuOscillation"]
         if cap_osc and dev:supports_capability_by_id("digituniverse06711.fcuOscillation") then
           local saved_osc = dev:get_field("last_fcu_osc") or "fixed"
-          local ev = cap_osc.oscillation(saved_osc)
-          ev.state_change = true
-          dev:emit_event(ev)
+          telemetry_handler.emit_event(dev, nil, cap_osc.oscillation(saved_osc))
         end
 
         local cap_info = capabilities["digituniverse06711.fcuInfo"]
         if cap_info and dev:supports_capability_by_id("digituniverse06711.fcuInfo") then
           local saved_info = dev:get_field("last_fcu_info") or "정상"
-          local ev = cap_info.info(saved_info)
-          ev.state_change = true
-          dev:emit_event(ev)
+          telemetry_handler.emit_event(dev, nil, cap_info.info(saved_info))
         end
       end,
 
       elevator = function(dev)
         local cap_hist = capabilities["digituniverse06711.history"]
         if cap_hist then
-          local ev = cap_hist.history({ value = "대기 중" })
-          ev.state_change = true
-          dev:emit_event(ev)
+          telemetry_handler.emit_event(dev, nil, cap_hist.history({ value = "대기 중" }))
         end
       end
     }
@@ -212,7 +198,7 @@ local function device_init(driver, device)
   local comp_main = device.profile.components["main"]
   local cap_mgr = capabilities["digituniverse06711.deviceManager"]
   if cap_mgr and comp_main then
-    device:emit_component_event(comp_main, cap_mgr.action({ value = "idle" }))
+    telemetry_handler.emit_event(device, comp_main, cap_mgr.action({ value = "idle" }))
   end
 
   schedule_polling_timer(driver, device)

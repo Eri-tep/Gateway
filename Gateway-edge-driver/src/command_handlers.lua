@@ -6,6 +6,17 @@ local log = require "log"
 
 local CommandHandlers = {}
 
+local DEFAULT_POLL_INTERVAL = 30
+
+local function emit_comp_event(device, comp, cap_event)
+  telemetry_handler.emit_event(device, comp, cap_event)
+end
+
+local function emit_main_event(device, cap_event)
+  local comp_main = device and device.profile and device.profile.components and device.profile.components["main"]
+  telemetry_handler.emit_event(device, comp_main, cap_event)
+end
+
 local FCU_AC_MODE_TO_VAL  = { cool = 1, heat = 2, wind = 3, fanOnly = 3 }
 local STANDARD_AC_MODE_TO_VAL = {
   cool = 1,
@@ -121,27 +132,22 @@ local CHILD_REFRESH_DISPATCH = {
     local cap_away = capabilities["digituniverse06711.heatingAway"]
     if cap_away and device:supports_capability_by_id(cap_away.ID) then
       local cur_away = device:get_latest_state("main", cap_away.ID, cap_away.away.NAME) or "off"
-      local away_ev = cap_away.away(cur_away)
-      away_ev.state_change = true
-      device:emit_event(away_ev)
+      emit_main_event(device, cap_away.away(cur_away))
     end
     if device:supports_capability_by_id(capabilities.switch.ID) then
       local cur_sw = device:get_latest_state("main", capabilities.switch.ID, capabilities.switch.switch.NAME) or "off"
       local sw_ev = (cur_sw == "on") and capabilities.switch.switch.on() or capabilities.switch.switch.off()
-      sw_ev.state_change = true
-      device:emit_event(sw_ev)
+      emit_main_event(device, sw_ev)
     end
     if device:supports_capability_by_id(capabilities.thermostatMode.ID) then
-      local ev = capabilities.thermostatMode.supportedThermostatModes({ "heat", "away", "off" })
-      ev.state_change = true
-      device:emit_event(ev)
+      emit_main_event(device, capabilities.thermostatMode.supportedThermostatModes({ "heat", "away", "off" }))
     end
   end,
 
   outlet = function(driver, device)
     if device:supports_capability_by_id(capabilities.energyMeter.ID) then
       local m_kwh = device:get_field("monthly_energy_kwh") or 0.0
-      device:emit_event(capabilities.energyMeter.energy({ value = m_kwh, unit = "kWh" }))
+      emit_main_event(device, capabilities.energyMeter.energy({ value = m_kwh, unit = "kWh" }))
     end
   end,
 
@@ -150,9 +156,7 @@ local CHILD_REFRESH_DISPATCH = {
     if cap_hist then
       local ev_active = device:get_field("ev_active")
       if not ev_active then
-        local ev = cap_hist.history({ value = "대기" })
-        ev.state_change = true
-        device:emit_event(ev)
+        emit_main_event(device, cap_hist.history({ value = "대기 중" }))
       end
     end
   end,
@@ -261,7 +265,7 @@ function CommandHandlers.handle_switch_on(driver, device, command)
 
   log.info(string.format("🔘 [CMD] Switch ON received on component: %s (Device: %s)", comp_id, tostring(device.label)))
   if comp then
-    device:emit_component_event(comp, capabilities.switch.switch.on())
+    emit_comp_event(device, comp, capabilities.switch.switch.on())
   end
 
   -- 자식 기기(도어폰)의 문열림 스위치인 경우
@@ -292,7 +296,7 @@ function CommandHandlers.handle_switch_on(driver, device, command)
     -- 1.5초 후 스위치 OFF 자동 원복
     device.thread:call_with_delay(1.5, function()
       if comp then
-        device:emit_component_event(comp, capabilities.switch.switch.off())
+        emit_comp_event(device, comp, capabilities.switch.switch.off())
       end
     end)
     return
@@ -322,11 +326,11 @@ function CommandHandlers.handle_switch_on(driver, device, command)
       log.info("🧹 [CMD] Clear Logs triggered from Logs switch!")
       local cap_rlog = capabilities["digituniverse06711.logHistory"]
       if cap_rlog then
-        device:emit_component_event(comp, cap_rlog.history({ value = "-" }))
+        emit_comp_event(device, comp, cap_rlog.history({ value = "-" }))
       end
       local cap_cd = capabilities["digituniverse06711.crashDump"]
       if cap_cd then
-        device:emit_component_event(comp, cap_cd.details({ value = "-" }))
+        emit_comp_event(device, comp, cap_cd.details({ value = "-" }))
       end
       local reg = device:get_field("ticker_registry") or {}
       if reg["history"] then
@@ -344,13 +348,15 @@ function CommandHandlers.handle_switch_on(driver, device, command)
       log.info("📶 [CMD] Wi-Fi Scan triggered from Network switch!")
       local cap_scan = capabilities["digituniverse06711.scan"]
       if cap_scan then
-        device:emit_component_event(comp, cap_scan.scanResult({ value = "Scanning..." }))
+        emit_comp_event(device, comp, cap_scan.scanResult({ value = "Scanning..." }))
       end
+      device:set_field("last_scan_result", "Scanning...")
 
-      -- 스캔 중에는 마스터 틱 레지스트리에서 scan 항목 임시 제거
+      -- 스캔 중에는 마스터 틱 레지스트리에서 scan 항목 및 이전 스캔 목록 임시 제거
       local reg = device:get_field("ticker_registry") or {}
       reg["scan"] = nil
       device:set_field("ticker_registry", reg)
+      device:set_field("scan_items", nil)
 
       cosock.spawn(function()
         local res, err = gateway_client.wifi_scan(ip, port)
@@ -390,7 +396,7 @@ function CommandHandlers.handle_switch_on(driver, device, command)
             fail_text = res.msg
           end
           if cap_scan then
-            device:emit_component_event(comp, cap_scan.scanResult({ value = fail_text }))
+            emit_comp_event(device, comp, cap_scan.scanResult({ value = fail_text }))
             device:set_field("last_scan_result", fail_text)
           end
         end
@@ -413,7 +419,7 @@ function CommandHandlers.handle_switch_on(driver, device, command)
   -- 1.5초 후 스위치 OFF 자동 원복 (원터치 펄스 스위치)
   device.thread:call_with_delay(1.5, function()
     if comp then
-      device:emit_component_event(comp, capabilities.switch.switch.off())
+      emit_comp_event(device, comp, capabilities.switch.switch.off())
     end
   end)
 end
@@ -427,13 +433,26 @@ function CommandHandlers.handle_switch_off(driver, device, command)
   local comp_id = command.component or "diagnostics"
   local comp = device.profile.components[comp_id]
   if comp then
-    device:emit_component_event(comp, capabilities.switch.switch.off())
+    emit_comp_event(device, comp, capabilities.switch.switch.off())
   end
 end
 
 -- ============================================================================
 -- Cloud OTA 핸들러 (GitHub Raw 바이너리 다운로드 및 무중단 적용)
 -- ============================================================================
+
+local function schedule_poll_timer(driver, device)
+  if device:get_field("poll_timer") then
+    device.thread:cancel_timer(device:get_field("poll_timer"))
+    device:set_field("poll_timer", nil)
+  end
+  local interval = device.preferences.pollingInterval or DEFAULT_POLL_INTERVAL
+  if interval < 5 then interval = 5 end
+  local timer = device.thread:call_on_schedule(interval, function()
+    pcall(refresh_telemetry, driver, device)
+  end, "gateway_poll_timer")
+  device:set_field("poll_timer", timer)
+end
 
 function CommandHandlers.handle_start_ota(driver, device, command)
   local ip, port = get_connection_info(device)
@@ -451,7 +470,7 @@ function CommandHandlers.handle_start_ota(driver, device, command)
   local comp_ota = device.profile.components["ota"]
   local cap_ostate = capabilities["digituniverse06711.build"]
   if comp_ota and cap_ostate then
-    device:emit_component_event(comp_ota, cap_ostate.build({ value = "Updating... (Downloading)" }))
+    emit_comp_event(device, comp_ota, cap_ostate.build({ value = "Updating... (Downloading)" }))
   end
 
   -- [핵심] ESP32 힙 메모리 고갈(low heap) 방지를 위해 기존 주기적 폴링 타이머 일시 취소
@@ -467,20 +486,11 @@ function CommandHandlers.handle_start_ota(driver, device, command)
   if not ok or (res == nil and err) then
     log.error(string.format("❌ [OTA] Failed to trigger Cloud OTA: %s", tostring(err or res)))
     if comp_ota and cap_ostate then
-      device:emit_component_event(comp_ota, cap_ostate.build({ value = "Failed (RPC Error)" }))
+      emit_comp_event(device, comp_ota, cap_ostate.build({ value = "Failed (RPC Error)" }))
     end
     -- 실패 시 즉시 텔레메트리 갱신 및 폴링 복구 (기존 타이머 중복 정리)
     pcall(refresh_telemetry, driver, device)
-    if device:get_field("poll_timer") then
-      device.thread:cancel_timer(device:get_field("poll_timer"))
-      device:set_field("poll_timer", nil)
-    end
-    local interval = device.preferences.pollingInterval or 30
-    if interval < 5 then interval = 5 end
-    local timer = device.thread:call_on_schedule(interval, function()
-      pcall(refresh_telemetry, driver, device)
-    end, "gateway_poll_timer")
-    device:set_field("poll_timer", timer)
+    schedule_poll_timer(driver, device)
     return
   end
 
@@ -498,16 +508,7 @@ function CommandHandlers.handle_start_ota(driver, device, command)
     pcall(refresh_telemetry, driver, device)
 
     -- 주기적 폴링 타이머 재등록 (기존 타이머 중복 방지 및 무조건 복구)
-    if device:get_field("poll_timer") then
-      device.thread:cancel_timer(device:get_field("poll_timer"))
-      device:set_field("poll_timer", nil)
-    end
-    local interval = device.preferences.pollingInterval or 30
-    if interval < 5 then interval = 5 end
-    local timer = device.thread:call_on_schedule(interval, function()
-      pcall(refresh_telemetry, driver, device)
-    end, "gateway_poll_timer")
-    device:set_field("poll_timer", timer)
+    schedule_poll_timer(driver, device)
   end, "ota_resume_timer")
   device:set_field("ota_resume_timer", resume_timer)
 end
@@ -537,7 +538,7 @@ function CommandHandlers.handle_child_device_action(driver, device, command)
   log.info(string.format("🎛️ [CMD] Device Manager Action requested: %s", tostring(action)))
 
   if cap_mgr and comp_main then
-    device:emit_component_event(comp_main, cap_mgr.action({ value = action }))
+    emit_comp_event(device, comp_main, cap_mgr.action({ value = action }))
   end
 
   local DEVICE_MANAGER_ACTIONS = {
@@ -658,7 +659,7 @@ function CommandHandlers.handle_child_device_action(driver, device, command)
         -- 동기화 완료 후 락 해제 및 Idle 복귀
         device:set_field("sync_in_progress", nil)
         if cap_mgr and comp_main then
-          device:emit_component_event(comp_main, cap_mgr.action({ value = "idle" }))
+          emit_comp_event(device, comp_main, cap_mgr.action({ value = "idle" }))
         end
       end, "child_device_add_worker")
     end,
@@ -693,7 +694,7 @@ function CommandHandlers.handle_child_device_action(driver, device, command)
       local total_wait = math.max(2.0, (#targets * 0.15) + 1.0)
       device.thread:call_with_delay(total_wait, function()
         if cap_mgr and comp_main then
-          device:emit_component_event(comp_main, cap_mgr.action({ value = "idle" }))
+          emit_comp_event(device, comp_main, cap_mgr.action({ value = "idle" }))
         end
       end)
     end,
@@ -752,9 +753,7 @@ local function handle_momentary_switch_on(device, ip, port, d_id, s1, s2)
   device:set_field("ev_active", true)
   local cap_hist = capabilities["digituniverse06711.history"]
   if cap_hist then
-    local h_evt = cap_hist.history({ value = "호출 중" })
-    h_evt.state_change = true
-    device:emit_event(h_evt)
+    emit_main_event(device, cap_hist.history({ value = "호출 중" }))
   end
   gateway_client.device_control(ip, port, d_id, s1, s2, "momentary", 1)
 end
@@ -768,9 +767,7 @@ local function handle_momentary_switch_off(device)
   end
   local cap_hist = capabilities["digituniverse06711.history"]
   if cap_hist then
-    local h_evt = cap_hist.history({ value = "대기 중" })
-    h_evt.state_change = true
-    device:emit_event(h_evt)
+    emit_main_event(device, cap_hist.history({ value = "대기 중" }))
   end
 end
 
@@ -806,13 +803,13 @@ local CHILD_SWITCH_ON_DISPATCH = {
 
     -- UI 상태 즉시 선반영
     local cap_m = capabilities["digituniverse06711.fcuMode"]
-    if cap_m then device:emit_event(cap_m.mode(saved_mode)) end
+    if cap_m then emit_main_event(device, cap_m.mode(saved_mode)) end
     local cap_sp = capabilities["digituniverse06711.fcuSetpoint"]
-    if cap_sp then device:emit_event(cap_sp.setpoint({ value = saved_temp, unit = "°C" })) end
+    if cap_sp then emit_main_event(device, cap_sp.setpoint({ value = saved_temp, unit = "°C" })) end
     local cap_f = capabilities["digituniverse06711.fcuFanSpeed"]
-    if cap_f then device:emit_event(cap_f.fanSpeed(saved_fan)) end
+    if cap_f then emit_main_event(device, cap_f.fanSpeed(saved_fan)) end
     local cap_o = capabilities["digituniverse06711.fcuOscillation"]
-    if cap_o then device:emit_event(cap_o.oscillation(saved_osc)) end
+    if cap_o then emit_main_event(device, cap_o.oscillation(saved_osc)) end
 
     -- 단일 통합 RPC 발송
     gateway_client.device_control_custom(ip, port, payload)
@@ -822,9 +819,7 @@ local CHILD_SWITCH_ON_DISPATCH = {
     -- 난방 전원 ON: 외출 모드 끄고 일반 난방(power=1) 가동
     local cap_away = capabilities["digituniverse06711.heatingAway"]
     if cap_away and device:supports_capability_by_id(cap_away.ID) then
-      local away_ev = cap_away.away("off")
-      away_ev.state_change = true
-      device:emit_event(away_ev)
+      emit_main_event(device, cap_away.away("off"))
     end
     gateway_client.device_control(ip, port, d_id, s1, s2, "power", 1)
   end,
@@ -837,15 +832,15 @@ local CHILD_SWITCH_ON_DISPATCH = {
     local cap_vent = capabilities["digituniverse06711.ventmode"]
     if cap_vent and device:supports_capability_by_id(cap_vent.ID) then
       pcall(function()
-        device:emit_event(cap_vent.ventMode({ value = "normal" }))
+        emit_main_event(device, cap_vent.ventMode({ value = "normal" }))
       end)
     end
     local cap_speed = capabilities["digituniverse06711.ventspeed"]
     if cap_speed and device:supports_capability_by_id(cap_speed.ID) then
-      device:emit_event(cap_speed.ventSpeed("low"))
+      emit_main_event(device, cap_speed.ventSpeed("low"))
     end
     if device:supports_capability_by_id(capabilities.fanSpeed.ID) then
-      device:emit_event(capabilities.fanSpeed.fanSpeed(1))
+      emit_main_event(device, capabilities.fanSpeed.fanSpeed(1))
     end
     gateway_client.device_control(ip, port, d_id, s1, s2, "power", 1)
   end,
@@ -868,7 +863,7 @@ local CHILD_SWITCH_OFF_DISPATCH = {
     -- 난방 전원 OFF: 외출 모드 끄고 난방 끄기(power=0)
     local cap_away = capabilities["digituniverse06711.heatingAway"]
     if cap_away and device:supports_capability_by_id(cap_away.ID) then
-      device:emit_event(cap_away.away("off"))
+      emit_main_event(device, cap_away.away("off"))
     end
     gateway_client.device_control(ip, port, d_id, s1, s2, "power", 0)
   end,
@@ -879,7 +874,7 @@ local CHILD_SWITCH_OFF_DISPATCH = {
 
   vent = function(driver, device, d_id, s1, s2, ip, port)
     if device:supports_capability_by_id(capabilities.fanSpeed.ID) then
-      device:emit_event(capabilities.fanSpeed.fanSpeed(0))
+      emit_main_event(device, capabilities.fanSpeed.fanSpeed(0))
     end
     gateway_client.device_control(ip, port, d_id, s1, s2, "power", 0)
   end,
@@ -956,10 +951,10 @@ function CommandHandlers.handle_child_switch_on(driver, device, command)
   log.info(string.format("💡 [CHILD CMD] %s ON -> DevID 0x%02X (%d-%d)", device.label, d_id, s1, s2))
 
   local cur_sw = device:get_latest_state("main", capabilities.switch.ID, capabilities.switch.switch.NAME) or "off"
-  device:emit_event(capabilities.switch.switch.on())
+  emit_main_event(device, capabilities.switch.switch.on())
 
   track_pending_control(device, "switch", "on", cur_sw, function(dev, prev)
-    dev:emit_event((prev == "on") and capabilities.switch.switch.on() or capabilities.switch.switch.off())
+    emit_main_event(dev, (prev == "on") and capabilities.switch.switch.on() or capabilities.switch.switch.off())
   end)
 
   local p_key = device.parent_assigned_child_key or ""
@@ -975,10 +970,10 @@ function CommandHandlers.handle_child_switch_off(driver, device, command)
   log.info(string.format("💡 [CHILD CMD] %s OFF -> DevID 0x%02X (%d-%d)", device.label, d_id, s1, s2))
 
   local cur_sw = device:get_latest_state("main", capabilities.switch.ID, capabilities.switch.switch.NAME) or "on"
-  device:emit_event(capabilities.switch.switch.off())
+  emit_main_event(device, capabilities.switch.switch.off())
 
   track_pending_control(device, "switch", "off", cur_sw, function(dev, prev)
-    dev:emit_event((prev == "on") and capabilities.switch.switch.on() or capabilities.switch.switch.off())
+    emit_main_event(dev, (prev == "on") and capabilities.switch.switch.on() or capabilities.switch.switch.off())
   end)
 
   local p_key = device.parent_assigned_child_key or ""
@@ -1001,9 +996,7 @@ function CommandHandlers.handle_child_set_heating_away(driver, device, command)
 
   local cap_away = capabilities["digituniverse06711.heatingAway"]
   if cap_away then
-    local away_ev = cap_away.away(is_on and "on" or "off")
-    away_ev.state_change = true
-    device:emit_event(away_ev)
+    emit_main_event(device, cap_away.away(is_on and "on" or "off"))
   end
 
   -- 기기(월패드) 자체에서 power=2(외출) 수신 시 switch.on 및 설정온도(10도)를 자동으로 통보하므로 드라이버는 순수하게 power만 전달
@@ -1025,19 +1018,14 @@ function CommandHandlers.handle_child_set_heating_setpoint(driver, device, comma
   log.info(string.format("🔥 [CHILD CMD] %s SetTemp -> %dC (DevID 0x%02X %d-%d)", device.label, temp, d_id, s1, s2))
 
   local sp_evt = capabilities.thermostatHeatingSetpoint.heatingSetpoint({ value = temp, unit = "C" })
-  sp_evt.state_change = true
-  local comp_temp = device.profile.components["temperature"]
-  if comp_temp then
-    device:emit_component_event(comp_temp, sp_evt)
-  else
-    device:emit_event(sp_evt)
-  end
+  local comp_temp = device.profile.components["temperature"] or device.profile.components["main"]
+  emit_comp_event(device, comp_temp, sp_evt)
 
   -- 온도 조절 시 전원 켜짐 보장 및 외출 모드 자동 해제
-  device:emit_event(capabilities.switch.switch.on())
+  emit_main_event(device, capabilities.switch.switch.on())
   local cap_away = capabilities["digituniverse06711.heatingAway"]
   if cap_away and device:supports_capability_by_id(cap_away.ID) then
-    device:emit_event(cap_away.away("off"))
+    emit_main_event(device, cap_away.away("off"))
   end
 
   -- 슬라이더 연속 조작 시 월패드 버스 폭주를 방지하는 300ms 디바운스
@@ -1060,12 +1048,8 @@ end
 local THERMO_MODE_HANDLERS = {
   fcu = function(driver, device, d_id, s1, s2, mode)
     local val = FCU_AC_MODE_TO_VAL[mode] or 1
-    local comp_mode = device.profile.components["mode"]
-    if comp_mode then
-      device:emit_component_event(comp_mode, capabilities.thermostatMode.thermostatMode(mode))
-    else
-      device:emit_event(capabilities.thermostatMode.thermostatMode(mode))
-    end
+    local comp_mode = device.profile.components["mode"] or device.profile.components["main"]
+    emit_comp_event(device, comp_mode, capabilities.thermostatMode.thermostatMode(mode))
     local ip, port = get_gateway_ip_port(driver)
     gateway_client.device_control(ip, port, d_id, s1, s2, "mode", val)
   end,
@@ -1073,7 +1057,7 @@ local THERMO_MODE_HANDLERS = {
     local pwr = THERMO_MODE_TO_PWR[mode] or 0
     local ip, port = get_gateway_ip_port(driver)
     log.info(string.format("🔥 [CHILD CMD] %s SetMode -> %s (pwr=%d, DevID 0x%02X %d-%d)", device.label, mode, pwr, d_id, s1, s2))
-    device:emit_event(capabilities.thermostatMode.thermostatMode(mode))
+    emit_main_event(device, capabilities.thermostatMode.thermostatMode(mode))
     gateway_client.device_control(ip, port, d_id, s1, s2, "power", pwr)
   end,
 }
@@ -1094,8 +1078,7 @@ function CommandHandlers.handle_child_set_cooling_setpoint(driver, device, comma
   local temp = math.floor((tonumber(raw_temp) or 24) + 0.5)
 
   local sp_evt = capabilities.thermostatCoolingSetpoint.coolingSetpoint({ value = temp, unit = "C" })
-  sp_evt.state_change = true
-  device:emit_event(sp_evt)
+  emit_main_event(device, sp_evt)
 
   device:set_field("last_aircon_temp", temp, { persist = true })
 
@@ -1119,7 +1102,7 @@ end
 local AC_MODE_HANDLERS = {
   fcu = function(driver, device, d_id, s1, s2, mode)
     local val = FCU_AC_MODE_TO_VAL[mode] or 1
-    device:emit_event(capabilities.airConditionerMode.airConditionerMode(mode))
+    emit_main_event(device, capabilities.airConditionerMode.airConditionerMode(mode))
     local ip, port = get_gateway_ip_port(driver)
     gateway_client.device_control(ip, port, d_id, s1, s2, "mode", val)
   end,
@@ -1127,7 +1110,7 @@ local AC_MODE_HANDLERS = {
     local mode_code = STANDARD_AC_MODE_TO_VAL[mode] or 1
     local ip, port = get_gateway_ip_port(driver)
     log.info(string.format("❄️ [AIRCON CMD] %s SetAirconMode -> %s (%d, DevID 0x%02X %d-%d)", device.label, mode, mode_code, d_id, s1, s2))
-    device:emit_event(capabilities.airConditionerMode.airConditionerMode(mode))
+    emit_main_event(device, capabilities.airConditionerMode.airConditionerMode(mode))
     gateway_client.device_control(ip, port, d_id, s1, s2, "mode", mode_code)
   end,
 }
@@ -1168,9 +1151,7 @@ function CommandHandlers.handle_fcu_set_mode(driver, device, command)
 
   local cap = capabilities["digituniverse06711.fcuMode"]
   if cap then
-    local evt = cap.mode(mode)
-    evt.state_change = true
-    device:emit_event(evt)
+    emit_main_event(device, cap.mode(mode))
   end
 
   local is_power_on = (device:get_latest_state("main", capabilities.switch.ID, capabilities.switch.switch.NAME) == "on")
@@ -1194,9 +1175,7 @@ function CommandHandlers.handle_fcu_set_fan_speed(driver, device, command)
 
   local cap = capabilities["digituniverse06711.fcuFanSpeed"]
   if cap then
-    local evt = cap.fanSpeed(fan_mode)
-    evt.state_change = true
-    device:emit_event(evt)
+    emit_main_event(device, cap.fanSpeed(fan_mode))
   end
 
   local is_power_on = (device:get_latest_state("main", capabilities.switch.ID, capabilities.switch.switch.NAME) == "on")
@@ -1221,9 +1200,7 @@ function CommandHandlers.handle_fcu_set_oscillation(driver, device, command)
 
   local cap = capabilities["digituniverse06711.fcuOscillation"]
   if cap then
-    local evt = cap.oscillation(osc)
-    evt.state_change = true
-    device:emit_event(evt)
+    emit_main_event(device, cap.oscillation(osc))
   end
 
   local is_power_on = (device:get_latest_state("main", capabilities.switch.ID, capabilities.switch.switch.NAME) == "on")
@@ -1252,9 +1229,7 @@ function CommandHandlers.handle_fcu_set_setpoint(driver, device, command)
 
   local cap = capabilities["digituniverse06711.fcuSetpoint"]
   if cap then
-    local evt = cap.setpoint({ value = temp, unit = "°C" })
-    evt.state_change = true
-    device:emit_event(evt)
+    emit_main_event(device, cap.setpoint({ value = temp, unit = "°C" }))
   end
 
   local is_power_on = (device:get_latest_state("main", capabilities.switch.ID, capabilities.switch.switch.NAME) == "on")
@@ -1280,19 +1255,15 @@ function CommandHandlers.handle_child_set_ac_fan_mode(driver, device, command)
 
   if d_id == 0x2C then
     local val = FCU_FAN_MODE_TO_VAL[fan_mode] or 4
-    local comp_fan = device.profile.components["fan"]
-    if comp_fan then
-      device:emit_component_event(comp_fan, capabilities.airConditionerFanMode.fanMode(fan_mode))
-    else
-      device:emit_event(capabilities.airConditionerFanMode.fanMode(fan_mode))
-    end
+    local comp_fan = device.profile.components["fan"] or device.profile.components["main"]
+    emit_comp_event(device, comp_fan, capabilities.airConditionerFanMode.fanMode(fan_mode))
     local ip, port = get_gateway_ip_port(driver)
     gateway_client.device_control(ip, port, d_id, s1, s2, "fan_speed", val)
     return
   end
 
   if capabilities.airConditionerFanMode then
-    device:emit_event(capabilities.airConditionerFanMode.fanMode(fan_mode))
+    emit_main_event(device, capabilities.airConditionerFanMode.fanMode(fan_mode))
   end
 end
 
@@ -1301,12 +1272,8 @@ function CommandHandlers.handle_child_set_oscillation_mode(driver, device, comma
   if not d_id or d_id ~= 0x2C then return end
   local mode = (command.args and (command.args.mode or command.args.fanOscillationMode)) or "fixed"
   local val = FCU_SWING_TO_VAL[mode] or 0
-  local comp_osc = device.profile.components["oscillation"]
-  if comp_osc then
-    device:emit_component_event(comp_osc, capabilities.fanOscillationMode.fanOscillationMode(mode))
-  else
-    device:emit_event(capabilities.fanOscillationMode.fanOscillationMode(mode))
-  end
+  local comp_osc = device.profile.components["oscillation"] or device.profile.components["main"]
+  emit_comp_event(device, comp_osc, capabilities.fanOscillationMode.fanOscillationMode(mode))
   local ip, port = get_gateway_ip_port(driver)
   gateway_client.device_control(ip, port, d_id, s1, s2, "swing", val)
 end
@@ -1355,13 +1322,11 @@ function CommandHandlers.handle_child_set_vent_mode(driver, device, command)
   local cap_vent = capabilities["digituniverse06711.ventmode"]
   if cap_vent then
     pcall(function()
-      device:emit_event(cap_vent.ventMode({ value = mode_str }))
+      emit_main_event(device, cap_vent.ventMode({ value = mode_str }))
     end)
   end
 
-  local sw_on = capabilities.switch.switch.on()
-  sw_on.state_change = true
-  device:emit_event(sw_on)
+  emit_main_event(device, capabilities.switch.switch.on())
 
   gateway_client.device_control(ip, port, d_id, s1, s2, "vent_mode", mode_val)
 end
@@ -1387,12 +1352,10 @@ function CommandHandlers.handle_child_set_vent_speed(driver, device, command)
 
   local cap_speed = capabilities["digituniverse06711.ventspeed"]
   if cap_speed then
-    device:emit_event(cap_speed.ventSpeed(speed_str))
+    emit_main_event(device, cap_speed.ventSpeed(speed_str))
   end
 
-  local sw_on = capabilities.switch.switch.on()
-  sw_on.state_change = true
-  device:emit_event(sw_on)
+  emit_main_event(device, capabilities.switch.switch.on())
 
   gateway_client.device_control(ip, port, d_id, s1, s2, "fan_speed", spd)
 end
@@ -1404,12 +1367,10 @@ function CommandHandlers.handle_child_set_fan_speed(driver, device, command)
   log.info(string.format("🌀 [CHILD CMD] %s SetFanSpeed -> %d (DevID 0x%02X %d-%d)", device.label, spd, d_id, s1, s2))
 
   if capabilities.fanSpeed then
-    device:emit_event(capabilities.fanSpeed.fanSpeed(spd))
+    emit_main_event(device, capabilities.fanSpeed.fanSpeed(spd))
   end
 
-  local sw_on = capabilities.switch.switch.on()
-  sw_on.state_change = true
-  device:emit_event(sw_on)
+  emit_main_event(device, capabilities.switch.switch.on())
 
   -- 실링팬/팬속도 슬라이더 연속 조작 방지 300ms 디바운스
   local old_timer = device:get_field("fan_speed_timer")
@@ -1433,7 +1394,7 @@ function CommandHandlers.handle_child_valve_close(driver, device, command)
   if not d_id then return end
   local ip, port = get_gateway_ip_port(driver)
   log.info(string.format("🔒 [CHILD CMD] %s CLOSE -> DevID 0x%02X (%d-%d)", device.label, d_id, s1, s2))
-  device:emit_event(capabilities.valve.valve.closed())
+  emit_main_event(device, capabilities.valve.valve.closed())
   gateway_client.device_control(ip, port, d_id, s1, s2, "valve_close", 0)
 end
 
@@ -1445,12 +1406,10 @@ function CommandHandlers.handle_child_momentary_push(driver, device, command)
   device:set_field("ev_active", true)
   device:set_field("ev_call_ts", os.time())
   device:set_field("ev_arrived_until", nil)
-  device:emit_event(capabilities.switch.switch.on())
+  emit_main_event(device, capabilities.switch.switch.on())
   local cap_hist = capabilities["digituniverse06711.history"]
   if cap_hist then
-    local h_evt = cap_hist.history({ value = "호출 중" })
-    h_evt.state_change = true
-    device:emit_event(h_evt)
+    emit_main_event(device, cap_hist.history({ value = "호출 중" }))
   end
   gateway_client.device_control(ip, port, d_id, s1, s2, "momentary", 1)
 end
