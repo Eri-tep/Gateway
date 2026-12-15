@@ -82,6 +82,7 @@ local function emit_event(device, comp, cap_event)
   -- 값이 변경되었거나 캐시가 없는 경우에만 방출
   if prev_val == nil or not values_equal(prev_val, new_val) then
     cache[cache_key] = new_val
+    device:set_field("__emit_cache", cache)
     dispatch()
   end
 end
