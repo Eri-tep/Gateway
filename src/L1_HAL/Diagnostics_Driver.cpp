@@ -780,55 +780,10 @@ namespace {
 std::atomic<uint8_t> s_cached_cpu0{0};
 std::atomic<uint8_t> s_cached_cpu1{0};
 
-constexpr uint8_t CPU_HYSTERESIS_PCT = 2;
-constexpr uint32_t CPU_STABILIZE_MS = Config::Metrics::SAMPLE_INTERVAL_MS;
-
-struct CpuCoreStabilizer {
-  bool has_initial{false};
-  uint8_t confirmed_pct{0};
-  uint32_t cand_start_ms{0};
-  uint32_t cand_sum{0};
-  uint32_t cand_count{0};
-
-  uint8_t update(uint8_t raw_pct, uint32_t now_ms) noexcept {
-    if (!has_initial) {
-      confirmed_pct = raw_pct;
-      has_initial = true;
-      cand_sum = 0;
-      cand_count = 0;
-      return confirmed_pct;
-    }
-
-    const uint8_t diff = (raw_pct >= confirmed_pct)
-                             ? static_cast<uint8_t>(raw_pct - confirmed_pct)
-                             : static_cast<uint8_t>(confirmed_pct - raw_pct);
-    if (diff < CPU_HYSTERESIS_PCT) {
-      cand_sum = 0;
-      cand_count = 0;
-      return confirmed_pct;
-    }
-
-    if (cand_count == 0) {
-      cand_start_ms = now_ms;
-    }
-    cand_sum += raw_pct;
-    cand_count++;
-
-    if (static_cast<uint32_t>(now_ms - cand_start_ms) >= CPU_STABILIZE_MS) {
-      confirmed_pct =
-          static_cast<uint8_t>((cand_sum + (cand_count / 2U)) / cand_count);
-      cand_sum = 0;
-      cand_count = 0;
-    }
-    return confirmed_pct;
-  }
-};
-
 struct CpuSamplerState {
   bool initialized{false};
   uint32_t prev_wall_us{0};
   uint32_t prev_idle[2]{0, 0};
-  CpuCoreStabilizer core[2]{};
 };
 
 CpuSamplerState s_cpu_sampler{};
@@ -1075,7 +1030,6 @@ void System_GetCh1Metrics(uint32_t &poll_cnt, uint32_t &vip_cnt, uint32_t &norma
 void System_RecordMetricsSample(uint16_t used_ram_kb) noexcept {
   const int64_t now_us64 = esp_timer_get_time();
   const uint32_t now_us = static_cast<uint32_t>(now_us64);
-  const uint32_t now_ms = static_cast<uint32_t>(now_us64 / 1000LL);
   const uint32_t idle0 =
       static_cast<uint32_t>(ulTaskGetIdleRunTimeCounterForCore(0));
   const uint32_t idle1 =
@@ -1103,8 +1057,8 @@ void System_RecordMetricsSample(uint16_t used_ram_kb) noexcept {
     const uint8_t raw0 = computeRawCpuPct(d_idle0, dt);
     const uint8_t raw1 = computeRawCpuPct(d_idle1, dt);
 
-    c0 = s_cpu_sampler.core[0].update(raw0, now_ms);
-    c1 = s_cpu_sampler.core[1].update(raw1, now_ms);
+    c0 = raw0;
+    c1 = raw1;
 
     s_cached_cpu0.store(c0, std::memory_order_relaxed);
     s_cached_cpu1.store(c1, std::memory_order_relaxed);
