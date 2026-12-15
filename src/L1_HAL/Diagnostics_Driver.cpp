@@ -781,15 +781,24 @@ std::atomic<uint8_t> s_cached_cpu0{0};
 std::atomic<uint8_t> s_cached_cpu1{0};
 
 constexpr uint8_t CPU_HYSTERESIS_PCT = 2;
-constexpr uint32_t CPU_STABILIZE_MS = 3000;
+constexpr uint32_t CPU_STABILIZE_MS = Config::Metrics::SAMPLE_INTERVAL_MS;
 
 struct CpuCoreStabilizer {
+  bool has_initial{false};
   uint8_t confirmed_pct{0};
   uint32_t cand_start_ms{0};
   uint32_t cand_sum{0};
   uint32_t cand_count{0};
 
   uint8_t update(uint8_t raw_pct, uint32_t now_ms) noexcept {
+    if (!has_initial) {
+      confirmed_pct = raw_pct;
+      has_initial = true;
+      cand_sum = 0;
+      cand_count = 0;
+      return confirmed_pct;
+    }
+
     const uint8_t diff = (raw_pct >= confirmed_pct)
                              ? static_cast<uint8_t>(raw_pct - confirmed_pct)
                              : static_cast<uint8_t>(confirmed_pct - raw_pct);
@@ -969,7 +978,7 @@ MetricSample SystemMetricsTracker::getCurrent() const noexcept {
 
 int8_t System_ReadTempC() { return static_cast<int8_t>(temperatureRead()); }
 
-void System_ReadCpuPct(uint8_t &cpu0_out, uint8_t &cpu1_out) {
+void System_ReadCpuPct(uint8_t &cpu0_out, uint8_t &cpu1_out) noexcept {
   cpu0_out = s_cached_cpu0.load(std::memory_order_relaxed);
   cpu1_out = s_cached_cpu1.load(std::memory_order_relaxed);
 }
@@ -1080,24 +1089,25 @@ void System_RecordMetricsSample(uint16_t used_ram_kb) noexcept {
     s_cpu_sampler.prev_idle[0] = idle0;
     s_cpu_sampler.prev_idle[1] = idle1;
     s_cpu_sampler.initialized = true;
-  } else {
-    const uint32_t dt = now_us - s_cpu_sampler.prev_wall_us;
-    if (dt > 0) {
-      const uint32_t d_idle0 = idle0 - s_cpu_sampler.prev_idle[0];
-      const uint32_t d_idle1 = idle1 - s_cpu_sampler.prev_idle[1];
-      s_cpu_sampler.prev_wall_us = now_us;
-      s_cpu_sampler.prev_idle[0] = idle0;
-      s_cpu_sampler.prev_idle[1] = idle1;
+    return;
+  }
 
-      const uint8_t raw0 = computeRawCpuPct(d_idle0, dt);
-      const uint8_t raw1 = computeRawCpuPct(d_idle1, dt);
+  const uint32_t dt = now_us - s_cpu_sampler.prev_wall_us;
+  if (dt > 0) {
+    const uint32_t d_idle0 = idle0 - s_cpu_sampler.prev_idle[0];
+    const uint32_t d_idle1 = idle1 - s_cpu_sampler.prev_idle[1];
+    s_cpu_sampler.prev_wall_us = now_us;
+    s_cpu_sampler.prev_idle[0] = idle0;
+    s_cpu_sampler.prev_idle[1] = idle1;
 
-      c0 = s_cpu_sampler.core[0].update(raw0, now_ms);
-      c1 = s_cpu_sampler.core[1].update(raw1, now_ms);
+    const uint8_t raw0 = computeRawCpuPct(d_idle0, dt);
+    const uint8_t raw1 = computeRawCpuPct(d_idle1, dt);
 
-      s_cached_cpu0.store(c0, std::memory_order_relaxed);
-      s_cached_cpu1.store(c1, std::memory_order_relaxed);
-    }
+    c0 = s_cpu_sampler.core[0].update(raw0, now_ms);
+    c1 = s_cpu_sampler.core[1].update(raw1, now_ms);
+
+    s_cached_cpu0.store(c0, std::memory_order_relaxed);
+    s_cached_cpu1.store(c1, std::memory_order_relaxed);
   }
 
   s_metrics.addSample(c0, c1, used_ram_kb, System_ReadTempC());

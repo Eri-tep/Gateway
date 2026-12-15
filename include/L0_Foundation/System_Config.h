@@ -8,7 +8,7 @@
 #include <expected>
 
 namespace Config {
-constexpr const char *FIRMWARE_VERSION = "v1.0.3";
+constexpr const char *FIRMWARE_VERSION = "v1.0.5";
 } // namespace Config
 
 namespace Config::Task {
