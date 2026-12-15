@@ -299,8 +299,8 @@ function TelemetryHandler.handle_telemetry(driver, device, data)
   emit_event(device, comp_diag, capabilities.switch.switch.off())
 
   -- 3-1. Cpu (접두사 제거: Core0(X%), Core1(Y%), 5% 데드밴드 양자화)
-  local c0 = deadband_quantize(device, "cpu0_q", (data.system and data.system.cpu0_load) or 0, 5)
-  local c1 = deadband_quantize(device, "cpu1_q", (data.system and data.system.cpu1_load) or 0, 5)
+  local c0 = (data.system and data.system.cpu0_load) or 0
+  local c1 = (data.system and data.system.cpu1_load) or 0
   local cpu_str = string.format("Core0(%d%%), Core1(%d%%)", c0, c1)
   local cap_cpu = capabilities["digituniverse06711.cpu"]
   if cap_cpu then
@@ -311,8 +311,8 @@ function TelemetryHandler.handle_telemetry(driver, device, data)
   local free_heap = (data.system and data.system.free_heap_kb) or 77
   local raw_used_heap = math.max(0, 320 - free_heap)
   local raw_ram_pct = math.max(0, math.min(100, raw_used_heap * 100 / 320))
-  local ram_pct = deadband_quantize(device, "ram_pct_q", raw_ram_pct, 5)
-  local used_heap = math.floor(ram_pct * 320 / 100 + 0.5)
+  local ram_pct = math.floor(raw_ram_pct + 0.5)
+  local used_heap = raw_used_heap
   local ram_str = string.format("%d%% (%d / 320 KB)", ram_pct, used_heap)
   local cap_ram = capabilities["digituniverse06711.ram"]
   if cap_ram then
