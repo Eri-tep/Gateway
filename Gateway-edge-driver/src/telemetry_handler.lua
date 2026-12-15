@@ -645,6 +645,62 @@ local function transition_elevator_state(dev, target_pwr, delay_sec)
   end
 end
 
+local TEMP_STABLE_SEC = 60
+local TEMP_JUMP_C = 2
+
+local function emit_temperature_stable(dev, comp, val)
+  if not (dev and capabilities.temperatureMeasurement) then return end
+  val = tonumber(val)
+  if not val or val <= 0 then return end
+
+  local function cancel_temp_timer()
+    local t = dev:get_field("temp_stable_timer")
+    if t then
+      dev.thread:cancel_timer(t)
+      dev:set_field("temp_stable_timer", nil)
+    end
+  end
+
+  local function publish(v)
+    dev:set_field("__temp_last", v)
+    dev:set_field("__temp_pending", nil)
+    emit_event(dev, comp, capabilities.temperatureMeasurement.temperature({ value = v, unit = "C" }))
+  end
+
+  local last = dev:get_field("__temp_last")
+  if last == nil then
+    cancel_temp_timer()
+    publish(val)
+    return
+  end
+
+  if val == last then
+    cancel_temp_timer()
+    dev:set_field("__temp_pending", nil)
+    return
+  end
+
+  if math.abs(val - last) >= TEMP_JUMP_C then
+    cancel_temp_timer()
+    publish(val)
+    return
+  end
+
+  if val == dev:get_field("__temp_pending") then
+    return
+  end
+
+  cancel_temp_timer()
+  dev:set_field("__temp_pending", val)
+  local t = dev.thread:call_with_delay(TEMP_STABLE_SEC, function()
+    dev:set_field("temp_stable_timer", nil)
+    if dev:get_field("__temp_pending") == val then
+      publish(val)
+    end
+  end, "temp_stable_timer")
+  dev:set_field("temp_stable_timer", t)
+end
+
 local DEVICE_TELEMETRY_HANDLERS = {
   ["switch"] = function(dev, event_data)
     if event_data.power ~= nil and capabilities.switch then
@@ -836,7 +892,7 @@ local DEVICE_TELEMETRY_HANDLERS = {
 
     -- 4. 실내 측정 온도 (temperatureMeasurement)
     if event_data.current_temp and capabilities.temperatureMeasurement then
-      emit_event(dev, comp_main, capabilities.temperatureMeasurement.temperature({ value = event_data.current_temp, unit = "C" }))
+      emit_temperature_stable(dev, comp_main, event_data.current_temp)
     end
 
     -- 5. 켜져 있고(power==1) 송풍(fanOnly) 외 유효한 냉방/난방 모드일 때만 '원복용 마지막 정상 상태' 격리 보존

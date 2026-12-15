@@ -347,6 +347,7 @@ local function device_removed(driver, device)
       "ev_arrival_timer",
       "master_roll_timer",
       "__rollback_timer",
+      "temp_stable_timer",
     }
     for _, t_key in ipairs(CHILD_TIMERS) do
       local t = device:get_field(t_key)
