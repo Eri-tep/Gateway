@@ -60,9 +60,11 @@ local function emit_event(device, comp, cap_event)
     else
       ev, err = device:emit_event(cap_event)
     end
-    if err then
-      log.error(string.format("Failed to emit event: %s", tostring(err)))
+    if err or ev == false then
+      log.error(string.format("Failed to emit event: %s", tostring(err or "dispatch failed")))
+      return false
     end
+    return true
   end
 
   if cap_id == nil or attr == nil or new_val == nil then
@@ -81,9 +83,10 @@ local function emit_event(device, comp, cap_event)
 
   -- 값이 변경되었거나 캐시가 없는 경우에만 방출
   if prev_val == nil or not values_equal(prev_val, new_val) then
-    cache[cache_key] = new_val
-    device:set_field("__emit_cache", cache)
-    dispatch()
+    if dispatch() then
+      cache[cache_key] = new_val
+      device:set_field("__emit_cache", cache)
+    end
   end
 end
 
