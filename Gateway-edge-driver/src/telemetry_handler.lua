@@ -301,9 +301,9 @@ function TelemetryHandler.handle_telemetry(driver, device, data)
   -- 3-0. Switch (시스템 재부팅 스위치) 🟦 대표 파란 헤더
   emit_event(device, comp_diag, capabilities.switch.switch.off())
 
-  -- 3-1. Cpu (접두사 제거: Core0(X%), Core1(Y%), 5% 데드밴드 양자화)
-  local c0 = deadband_quantize(device, "cpu0_load_q", (data.system and data.system.cpu0_load) or 0, 5)
-  local c1 = deadband_quantize(device, "cpu1_load_q", (data.system and data.system.cpu1_load) or 0, 5)
+  -- 3-1. Cpu (접두사 제거: Core0(X%), Core1(Y%), 3% 데드밴드 양자화)
+  local c0 = deadband_quantize(device, "cpu0_load_q", (data.system and data.system.cpu0_load) or 0, 3)
+  local c1 = deadband_quantize(device, "cpu1_load_q", (data.system and data.system.cpu1_load) or 0, 3)
   local cpu_str = string.format("Core0(%d%%), Core1(%d%%)", c0, c1)
   local cap_cpu = capabilities["digituniverse06711.cpu"]
   if cap_cpu then
