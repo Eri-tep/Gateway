@@ -92,7 +92,20 @@ end
 
 TelemetryHandler.emit_event = emit_event
 
--- Deadband + step quantization helper to suppress minor metric jitter
+-- Hysteresis helper: report the actual value only when it moves at least
+-- `threshold` percentage points from the last reported value. No quantization,
+-- no periodic forced publish; polling still observes every actual change.
+local function hysteresis(device, field_key, raw_val, threshold)
+  local val = math.floor(math.max(0, math.min(100, tonumber(raw_val) or 0)) + 0.5)
+  local prev = device:get_field(field_key)
+  if prev == nil or math.abs(val - prev) >= threshold then
+    device:set_field(field_key, val)
+    return val
+  end
+  return prev
+end
+
+-- Deadband + step quantization helper to suppress minor metric jitter (WiFi LQI only)
 local function deadband_quantize(device, field_key, raw_val, step)
   local val = math.max(0, math.min(100, tonumber(raw_val) or 0))
   local prev = device:get_field(field_key)
@@ -301,20 +314,30 @@ function TelemetryHandler.handle_telemetry(driver, device, data)
   -- 3-0. Switch (시스템 재부팅 스위치) 🟦 대표 파란 헤더
   emit_event(device, comp_diag, capabilities.switch.switch.off())
 
-  -- 3-1. Cpu (접두사 제거: Core0(X%), Core1(Y%), 3% 데드밴드 양자화)
-  local c0 = deadband_quantize(device, "cpu0_load_q", (data.system and data.system.cpu0_load) or 0, 3)
-  local c1 = deadband_quantize(device, "cpu1_load_q", (data.system and data.system.cpu1_load) or 0, 3)
+  -- 3-1. Cpu (접두사 제거: Core0(X%), Core1(Y%), 실제값·2% 히스테리시스)
+  local c0 = hysteresis(device, "cpu0_load_h", (data.system and data.system.cpu0_load) or 0, 2)
+  local c1 = hysteresis(device, "cpu1_load_h", (data.system and data.system.cpu1_load) or 0, 2)
   local cpu_str = string.format("Core0(%d%%), Core1(%d%%)", c0, c1)
   local cap_cpu = capabilities["digituniverse06711.cpu"]
   if cap_cpu then
     emit_event(device, comp_diag, cap_cpu.cpuLoad({ value = cpu_str }))
   end
 
-  -- 3-2. Ram (접두사 제거: X% (Y / 320 KB), used_heap 10KB 양자화)
+  -- 3-2. Ram (접두사 제거: X% (Y / 320 KB), 실제값·2% 히스테리시스)
   local free_heap = (data.system and data.system.free_heap_kb) or 77
-  local raw_used_heap = math.max(0, 320 - free_heap)
-  local used_heap = math.floor(raw_used_heap / 10 + 0.5) * 10
-  local ram_pct = math.floor(used_heap * 100 / 320 + 0.5)
+  local raw_used_heap = math.max(0, math.min(320, 320 - free_heap))
+  local raw_ram_pct = math.floor(raw_used_heap * 100 / 320 + 0.5)
+  local prev_ram_pct = device:get_field("ram_pct_h")
+  local used_heap, ram_pct
+  if prev_ram_pct == nil or math.abs(raw_ram_pct - prev_ram_pct) >= 2 then
+    used_heap = math.floor(raw_used_heap + 0.5)
+    ram_pct = raw_ram_pct
+    device:set_field("ram_pct_h", ram_pct)
+    device:set_field("ram_used_h", used_heap)
+  else
+    ram_pct = prev_ram_pct
+    used_heap = device:get_field("ram_used_h") or math.floor(raw_used_heap + 0.5)
+  end
   local ram_str = string.format("%d%% (%d / 320 KB)", ram_pct, used_heap)
   local cap_ram = capabilities["digituniverse06711.ram"]
   if cap_ram then
