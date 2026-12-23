@@ -329,7 +329,7 @@ function TelemetryHandler.handle_telemetry(driver, device, data, force_publish)
   local cpu_str = string.format("Core0(%d%%), Core1(%d%%)", c0, c1)
   local cap_cpu = capabilities["digituniverse06711.cpu"]
   if cap_cpu then
-    emit_event(device, comp_diag, cap_cpu.cpuLoad({ value = cpu_str }), force_publish)
+    emit_event(device, comp_diag, cap_cpu.cpuLoad({ value = cpu_str, state_change = force_publish or nil }), force_publish)
   end
 
   -- 3-2. Ram (접두사 제거: X% (Y / 320 KB), 실제값·2% 히스테리시스)
@@ -350,7 +350,7 @@ function TelemetryHandler.handle_telemetry(driver, device, data, force_publish)
   local ram_str = string.format("%d%% (%d / 320 KB)", ram_pct, used_heap)
   local cap_ram = capabilities["digituniverse06711.ram"]
   if cap_ram then
-    emit_event(device, comp_diag, cap_ram.ram({ value = ram_str }), force_publish)
+    emit_event(device, comp_diag, cap_ram.ram({ value = ram_str, state_change = force_publish or nil }), force_publish)
   end
 
   -- 3-3. Flash (접두사 제거: X% (Y / Z MB))
@@ -371,7 +371,7 @@ function TelemetryHandler.handle_telemetry(driver, device, data, force_publish)
   local flash_str = string.format("%d%% (%.2f / %.2f MB)", rom_pct or 49, f_used or 3.98, f_total or 8.19)
   local cap_flash = capabilities["digituniverse06711.flash"]
   if cap_flash then
-    emit_event(device, comp_diag, cap_flash.flash({ value = flash_str }), force_publish)
+    emit_event(device, comp_diag, cap_flash.flash({ value = flash_str, state_change = force_publish or nil }), force_publish)
   end
 
   -- ═══════════════════════════════════════════════════════════════════════════
@@ -453,7 +453,7 @@ function TelemetryHandler.handle_telemetry(driver, device, data, force_publish)
   end
   local cap_winfo = capabilities["digituniverse06711.wifi"]
   if cap_winfo then
-    emit_event(device, comp_net, cap_winfo.wifiInfo({ value = wifi_display }), force_publish)
+    emit_event(device, comp_net, cap_winfo.wifiInfo({ value = wifi_display, state_change = force_publish or nil }), force_publish)
   end
 
   -- 5-3. WiFi Mode
