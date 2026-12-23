@@ -162,7 +162,7 @@ local CHILD_REFRESH_DISPATCH = {
   end,
 }
 
-local function refresh_telemetry(driver, device)
+local function refresh_telemetry(driver, device, force_publish)
   local main_gw = nil
   for _, d in ipairs(driver:get_devices()) do
     if d.device_network_id == "esp32_wallpad_gateway_ctrl" then
@@ -175,7 +175,7 @@ local function refresh_telemetry(driver, device)
   local ip, port = get_connection_info(target_device)
   local data, err = gateway_client.get_telemetry(ip, port)
   if data and main_gw then
-    telemetry_handler.handle_telemetry(driver, main_gw, data)
+    telemetry_handler.handle_telemetry(driver, main_gw, data, force_publish)
   elseif not data then
     log.error("Failed to query gateway telemetry: " .. tostring(err))
   end
@@ -247,7 +247,8 @@ function CommandHandlers.handle_refresh(driver, device, command)
     return
   end
 
-  refresh_telemetry(driver, device)
+  -- refresh 명령: 진단 속성(cpuLoad·ram·flash·wifi) 히스테리시스 우회 강제 발행
+  refresh_telemetry(driver, device, true)
   device.thread:call_with_delay(0.2, function()
     reconcile_all_devices(driver)
   end)

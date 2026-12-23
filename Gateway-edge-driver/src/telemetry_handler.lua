@@ -33,7 +33,7 @@ local function values_equal(a, b)
 end
 
 -- Helper to emit component event safely with smart value deduplication
-local function emit_event(device, comp, cap_event)
+local function emit_event(device, comp, cap_event, force)
   if not (device and cap_event) then return end
 
   local target_comp = comp or (device.profile and device.profile.components and device.profile.components["main"])
@@ -81,8 +81,8 @@ local function emit_event(device, comp, cap_event)
   local cache_key = tostring(c_id) .. ":" .. tostring(cap_id) .. ":" .. tostring(attr)
   local prev_val = cache[cache_key]
 
-  -- 값이 변경되었거나 캐시가 없는 경우에만 방출
-  if prev_val == nil or not values_equal(prev_val, new_val) then
+  -- 값이 변경되었거나 캐시가 없는 경우에만 방출 (force: refresh 강제 발행)
+  if force or prev_val == nil or not values_equal(prev_val, new_val) then
     if dispatch() then
       cache[cache_key] = new_val
       device:set_field("__emit_cache", cache)
@@ -215,7 +215,7 @@ local REBOOT_REASON_MAP = {
   { pattern = "CPU Panic", label = "CPU Panic" },
 }
 
-function TelemetryHandler.handle_telemetry(driver, device, data)
+function TelemetryHandler.handle_telemetry(driver, device, data, force_publish)
   if not data or data.res ~= "ok" then
     log.warn("Invalid telemetry payload received from gateway")
     return
@@ -315,12 +315,21 @@ function TelemetryHandler.handle_telemetry(driver, device, data)
   emit_event(device, comp_diag, capabilities.switch.switch.off())
 
   -- 3-1. Cpu (접두사 제거: Core0(X%), Core1(Y%), 실제값·2% 히스테리시스)
-  local c0 = hysteresis(device, "cpu0_load_h", (data.system and data.system.cpu0_load) or 0, 2)
-  local c1 = hysteresis(device, "cpu1_load_h", (data.system and data.system.cpu1_load) or 0, 2)
+  local c0, c1
+  if force_publish then
+    -- refresh: 2pp 히스테리시스 우회, 실제값으로 기준값도 갱신
+    c0 = math.floor(math.max(0, math.min(100, tonumber(data.system and data.system.cpu0_load) or 0)) + 0.5)
+    c1 = math.floor(math.max(0, math.min(100, tonumber(data.system and data.system.cpu1_load) or 0)) + 0.5)
+    device:set_field("cpu0_load_h", c0)
+    device:set_field("cpu1_load_h", c1)
+  else
+    c0 = hysteresis(device, "cpu0_load_h", (data.system and data.system.cpu0_load) or 0, 2)
+    c1 = hysteresis(device, "cpu1_load_h", (data.system and data.system.cpu1_load) or 0, 2)
+  end
   local cpu_str = string.format("Core0(%d%%), Core1(%d%%)", c0, c1)
   local cap_cpu = capabilities["digituniverse06711.cpu"]
   if cap_cpu then
-    emit_event(device, comp_diag, cap_cpu.cpuLoad({ value = cpu_str }))
+    emit_event(device, comp_diag, cap_cpu.cpuLoad({ value = cpu_str, state_change = force_publish or nil }), force_publish)
   end
 
   -- 3-2. Ram (접두사 제거: X% (Y / 320 KB), 실제값·2% 히스테리시스)
@@ -329,7 +338,7 @@ function TelemetryHandler.handle_telemetry(driver, device, data)
   local raw_ram_pct = math.floor(raw_used_heap * 100 / 320 + 0.5)
   local prev_ram_pct = device:get_field("ram_pct_h")
   local used_heap, ram_pct
-  if prev_ram_pct == nil or math.abs(raw_ram_pct - prev_ram_pct) >= 2 then
+  if force_publish or prev_ram_pct == nil or math.abs(raw_ram_pct - prev_ram_pct) >= 2 then
     used_heap = math.floor(raw_used_heap + 0.5)
     ram_pct = raw_ram_pct
     device:set_field("ram_pct_h", ram_pct)
@@ -341,7 +350,7 @@ function TelemetryHandler.handle_telemetry(driver, device, data)
   local ram_str = string.format("%d%% (%d / 320 KB)", ram_pct, used_heap)
   local cap_ram = capabilities["digituniverse06711.ram"]
   if cap_ram then
-    emit_event(device, comp_diag, cap_ram.ram({ value = ram_str }))
+    emit_event(device, comp_diag, cap_ram.ram({ value = ram_str, state_change = force_publish or nil }), force_publish)
   end
 
   -- 3-3. Flash (접두사 제거: X% (Y / Z MB))
@@ -362,7 +371,7 @@ function TelemetryHandler.handle_telemetry(driver, device, data)
   local flash_str = string.format("%d%% (%.2f / %.2f MB)", rom_pct or 49, f_used or 3.98, f_total or 8.19)
   local cap_flash = capabilities["digituniverse06711.flash"]
   if cap_flash then
-    emit_event(device, comp_diag, cap_flash.flash({ value = flash_str }))
+    emit_event(device, comp_diag, cap_flash.flash({ value = flash_str, state_change = force_publish or nil }), force_publish)
   end
 
   -- ═══════════════════════════════════════════════════════════════════════════
@@ -431,14 +440,20 @@ function TelemetryHandler.handle_telemetry(driver, device, data)
     wifi_display = "Disconnected (0%)"
   elseif rssi then
     local raw_lqi = math.min(100, math.max(0, 2 * (rssi + 100)))
-    local lqi = deadband_quantize(device, "wifi_lqi_q", raw_lqi, 10)
+    local lqi
+    if force_publish then
+      lqi = math.floor(raw_lqi + 0.5)
+      device:set_field("wifi_lqi_q", lqi)
+    else
+      lqi = deadband_quantize(device, "wifi_lqi_q", raw_lqi, 10)
+    end
     wifi_display = string.format("%s (%d%%)", ssid, lqi)
   else
     wifi_display = string.format("%s (70%%)", ssid)
   end
   local cap_winfo = capabilities["digituniverse06711.wifi"]
   if cap_winfo then
-    emit_event(device, comp_net, cap_winfo.wifiInfo({ value = wifi_display }))
+    emit_event(device, comp_net, cap_winfo.wifiInfo({ value = wifi_display, state_change = force_publish or nil }), force_publish)
   end
 
   -- 5-3. WiFi Mode
