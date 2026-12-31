@@ -246,6 +246,19 @@ function TelemetryHandler.handle_telemetry(driver, device, data, force_publish)
     return
   end
 
+  -- 진단 속성(cpuLoad·ram·flash·wifi) 주기 강제 발행: 값이 안정적이면
+  -- 히스테리시스·데드밴드와 중복 제거로 무기한 무발행이 되어 중단으로
+  -- 오인된다. 마지막 강제 발행 후 1시간이 지난 폴링에서 실제값을
+  -- state_change 메타데이터로 강제 발행한다(refresh도 기준 시각 갱신).
+  local DIAG_FORCE_INTERVAL = 3600
+  local now_ts = os.time()
+  local last_force_ts = device:get_field("last_diag_force_ts")
+  local diag_force = force_publish or last_force_ts == nil
+    or (now_ts - last_force_ts) >= DIAG_FORCE_INTERVAL
+  if diag_force then
+    device:set_field("last_diag_force_ts", now_ts)
+  end
+
   log.info("📊 ══════════════ [ESP32 GATEWAY 6-CARD TELEMETRY REPORT] ══════════════")
   data.system = data.system or {}
   data.wifi = data.wifi or {}
@@ -323,8 +336,8 @@ function TelemetryHandler.handle_telemetry(driver, device, data, force_publish)
 
   -- 3-1. Cpu (접두사 제거: Core0(X%), Core1(Y%), 실제값·2% 히스테리시스)
   local c0, c1
-  if force_publish then
-    -- refresh: 2pp 히스테리시스 우회, 실제값으로 기준값도 갱신
+  if diag_force then
+    -- refresh/주기: 2pp 히스테리시스 우회, 실제값으로 기준값도 갱신
     c0 = math.floor(math.max(0, math.min(100, tonumber(data.system and data.system.cpu0_load) or 0)) + 0.5)
     c1 = math.floor(math.max(0, math.min(100, tonumber(data.system and data.system.cpu1_load) or 0)) + 0.5)
     device:set_field("cpu0_load_h", c0)
@@ -336,7 +349,7 @@ function TelemetryHandler.handle_telemetry(driver, device, data, force_publish)
   local cpu_str = string.format("Core0(%d%%), Core1(%d%%)", c0, c1)
   local cap_cpu = capabilities["digituniverse06711.cpu"]
   if cap_cpu then
-    emit_event(device, comp_diag, cap_cpu.cpuLoad({ value = cpu_str }), force_publish)
+    emit_event(device, comp_diag, cap_cpu.cpuLoad({ value = cpu_str }), diag_force)
   end
 
   -- 3-2. Ram (접두사 제거: X% (Y / 320 KB), 실제값·2% 히스테리시스)
@@ -345,7 +358,7 @@ function TelemetryHandler.handle_telemetry(driver, device, data, force_publish)
   local raw_ram_pct = math.floor(raw_used_heap * 100 / 320 + 0.5)
   local prev_ram_pct = device:get_field("ram_pct_h")
   local used_heap, ram_pct
-  if force_publish or prev_ram_pct == nil or math.abs(raw_ram_pct - prev_ram_pct) >= 2 then
+  if diag_force or prev_ram_pct == nil or math.abs(raw_ram_pct - prev_ram_pct) >= 2 then
     used_heap = math.floor(raw_used_heap + 0.5)
     ram_pct = raw_ram_pct
     device:set_field("ram_pct_h", ram_pct)
@@ -357,7 +370,7 @@ function TelemetryHandler.handle_telemetry(driver, device, data, force_publish)
   local ram_str = string.format("%d%% (%d / 320 KB)", ram_pct, used_heap)
   local cap_ram = capabilities["digituniverse06711.ram"]
   if cap_ram then
-    emit_event(device, comp_diag, cap_ram.ram({ value = ram_str }), force_publish)
+    emit_event(device, comp_diag, cap_ram.ram({ value = ram_str }), diag_force)
   end
 
   -- 3-3. Flash (접두사 제거: X% (Y / Z MB))
@@ -378,7 +391,7 @@ function TelemetryHandler.handle_telemetry(driver, device, data, force_publish)
   local flash_str = string.format("%d%% (%.2f / %.2f MB)", rom_pct or 49, f_used or 3.98, f_total or 8.19)
   local cap_flash = capabilities["digituniverse06711.flash"]
   if cap_flash then
-    emit_event(device, comp_diag, cap_flash.flash({ value = flash_str }), force_publish)
+    emit_event(device, comp_diag, cap_flash.flash({ value = flash_str }), diag_force)
   end
 
   -- ═══════════════════════════════════════════════════════════════════════════
@@ -448,7 +461,7 @@ function TelemetryHandler.handle_telemetry(driver, device, data, force_publish)
   elseif rssi then
     local raw_lqi = math.min(100, math.max(0, 2 * (rssi + 100)))
     local lqi
-    if force_publish then
+    if diag_force then
       lqi = math.floor(raw_lqi + 0.5)
       device:set_field("wifi_lqi_q", lqi)
     else
@@ -460,7 +473,7 @@ function TelemetryHandler.handle_telemetry(driver, device, data, force_publish)
   end
   local cap_winfo = capabilities["digituniverse06711.wifi"]
   if cap_winfo then
-    emit_event(device, comp_net, cap_winfo.wifiInfo({ value = wifi_display }), force_publish)
+    emit_event(device, comp_net, cap_winfo.wifiInfo({ value = wifi_display }), diag_force)
   end
 
   -- 5-3. WiFi Mode
